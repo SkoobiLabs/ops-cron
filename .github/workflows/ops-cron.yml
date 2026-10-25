@@ -13,11 +13,19 @@ name: SkoobiLabs Ops Cron
 # URLs are non-secret by studio SECURITY.md (auth is the CRON_SECRET gate, held as an Actions
 # secret — never exposed, and scheduled runs execute only from the default branch).
 #
-#   - process-emails    : ask@ triage + AI pre-triage, every 15 min (time-sensitive)
-#   - domain-health     : TLS + HTTP probe of every studio domain, every 30 min
-#   - connector-health  : live-product credential probes (token grants, SAS), every 30 min
-#   - daily-ops         : reviews / ad-metrics / data-health / summary, once daily
-#   - finance-weekly    : statements owed + invoices in flight + AI spend alerts, Mondays
+# 2026-10-25 — THE JOBS MOVED BACK TO VERCEL CRON; THIS WORKFLOW IS NOW THE WATCHDOG.
+# GitHub's scheduler fired the "every 15 minutes" ask@ triage 6–8 times a day (10/23: 6, 10/24: 8,
+# 10/25: 3 by 17:00Z) and skipped the 14:20 daily-ops on 10/25 — measured from this repo's run list.
+# A run that never starts never fails, so the dead-man's switch above could not see it. The seven
+# cron routes now run on admin's Vercel cron (admin/vercel.json), each stamps `cron_heartbeats` on
+# every run (admin/src/lib/heartbeat.ts), and the single job here calls /api/cron/watchdog, which
+# answers 503 when any job's last good run is older than its allowance. Vercel cannot watch itself;
+# GitHub, however late, fires several times a day — enough to notice hours of silence and email.
+#
+#   - watchdog   : GET /api/cron/watchdog, scheduled every 30 min (GitHub delivers a few a day)
+#   - keepalive  : monthly empty commit so GitHub never auto-disables the schedule
+#
+# Manual "Run workflow" is allowed for the watchdog only — it reads, it never triggers a job.
 #
 # SETUP: repo secret CRON_SECRET (Settings → Secrets and variables → Actions) = admin's Vercel
 # CRON_SECRET. Until set, all jobs no-op green (guard step) so no failure spam.
@@ -27,21 +35,17 @@ name: SkoobiLabs Ops Cron
 
 on:
   schedule:
-    - cron: "*/15 * * * *" # process-emails — every 15 min
-    - cron: "3-59/30 * * * *" # domain-health — every 30 min (offset so it never collides with the /15 tick)
-    - cron: "9-59/30 * * * *" # connector-health — every 30 min (own offset, no tick collisions)
-    - cron: "20 14 * * *" # daily-ops — once daily 14:20 UTC (~7:20am PT: morning briefing)
-    - cron: "5 14 * * 1" # finance-weekly — Mondays 14:05 UTC (~7:05am PT: statements owed, invoices in flight)
+    - cron: "*/30 * * * *" # watchdog — every 30 min as written; GitHub delivers a handful per day
     - cron: "41 6 1 * *" # keepalive — monthly empty commit so GitHub never auto-disables the schedules
-  workflow_dispatch: {} # manual "Run workflow" runs all (except keepalive)
+  workflow_dispatch: {} # manual run = the watchdog read only
 
 concurrency:
   group: ops-cron
   cancel-in-progress: false
 
 jobs:
-  process-emails:
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '*/15 * * * *'
+  watchdog:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '*/30 * * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -49,114 +53,16 @@ jobs:
         id: guard
         run: |
           if [ -z "${{ secrets.CRON_SECRET }}" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; else echo "run=true" >> "$GITHUB_OUTPUT"; fi
-      - name: Trigger ask@ email triage
+      - name: Ask admin which cron jobs have gone silent
         if: steps.guard.outputs.run == 'true'
         run: |
-          code=$(curl -sS --max-time 120 -o /tmp/out.json -w "%{http_code}" \
+          code=$(curl -sS --max-time 60 -o /tmp/out.json -w "%{http_code}" \
             -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
-            "https://admin.skoobilabs.com/api/cron/process-emails")
+            "https://admin.skoobilabs.com/api/cron/watchdog")
           echo "HTTP $code"; cat /tmp/out.json || true; echo ""
-          if [ "$code" != "200" ]; then echo "::error::process-emails returned HTTP $code — ask@ is NOT processing"; exit 1; fi
-      - name: AI pre-triage (new alerts + emails get a recommendation)
-        if: steps.guard.outputs.run == 'true'
-        run: |
-          code=$(curl -sS --max-time 280 -o /tmp/ai.json -w "%{http_code}" \
-            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
-            "https://admin.skoobilabs.com/api/cron/ai-triage")
-          echo "HTTP $code"; cat /tmp/ai.json || true; echo ""
-          if [ "$code" != "200" ]; then echo "::error::ai-triage returned HTTP $code — items arriving unrecommended"; exit 1; fi
-
-  domain-health:
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '3-59/30 * * * *'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Guard — skip until CRON_SECRET is configured
-        id: guard
-        run: |
-          if [ -z "${{ secrets.CRON_SECRET }}" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; else echo "run=true" >> "$GITHUB_OUTPUT"; fi
-      - name: Probe every studio domain (TLS + HTTP)
-        if: steps.guard.outputs.run == 'true'
-        run: |
-          code=$(curl -sS --max-time 180 -o /tmp/out.json -w "%{http_code}" \
-            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
-            "https://admin.skoobilabs.com/api/cron/domain-health")
-          echo "HTTP $code"; cat /tmp/out.json || true; echo ""
-          if [ "$code" != "200" ]; then echo "::error::domain-health returned HTTP $code — the domain watchdog is NOT running"; exit 1; fi
-          # NOT a failure of this workflow. The probe RAN and reported — and it
-          # already files a deduped data_alert + ops email naming whose move it
-          # is. Failing here too sent a SECOND, UNDEDUPED email on every tick:
-          # the A2P campaign probe added 2026-09-17 produced 18 "Run failed"
-          # emails in 2.5 days for one known condition with an open support
-          # ticket. GitHub cannot dedupe and cannot carry the whose-move text,
-          # so it is the wrong channel for a reported finding. This job is red
-          # only when the watchdog itself did not run (the HTTP check above).
-          if grep -q '"ok":false' /tmp/out.json; then echo "::warning::one or more domains are unhealthy — the probe reported it and alerted; see output above"; fi
-
-  connector-health:
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '9-59/30 * * * *'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Guard — skip until CRON_SECRET is configured
-        id: guard
-        run: |
-          if [ -z "${{ secrets.CRON_SECRET }}" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; else echo "run=true" >> "$GITHUB_OUTPUT"; fi
-      - name: Probe every live-product credential (token grants, SAS)
-        if: steps.guard.outputs.run == 'true'
-        run: |
-          code=$(curl -sS --max-time 180 -o /tmp/out.json -w "%{http_code}" \
-            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
-            "https://admin.skoobilabs.com/api/cron/connector-health")
-          echo "HTTP $code"; cat /tmp/out.json || true; echo ""
-          if [ "$code" != "200" ]; then echo "::error::connector-health returned HTTP $code — the credential watchdog is NOT running"; exit 1; fi
-          # NOT a failure of this workflow. The probe RAN and reported — and it
-          # already files a deduped data_alert + ops email naming whose move it
-          # is. Failing here too sent a SECOND, UNDEDUPED email on every tick:
-          # the A2P campaign probe added 2026-09-17 produced 18 "Run failed"
-          # emails in 2.5 days for one known condition with an open support
-          # ticket. GitHub cannot dedupe and cannot carry the whose-move text,
-          # so it is the wrong channel for a reported finding. This job is red
-          # only when the watchdog itself did not run (the HTTP check above).
-          if grep -q '"ok":false' /tmp/out.json; then echo "::warning::one or more connectors are unhealthy — the probe reported it and alerted; see output above"; fi
-
-  daily-ops:
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '20 14 * * *'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Guard — skip until CRON_SECRET is configured
-        id: guard
-        run: |
-          if [ -z "${{ secrets.CRON_SECRET }}" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; else echo "run=true" >> "$GITHUB_OUTPUT"; fi
-      - name: Trigger daily ops (reviews, ad-metrics, data-health, summary)
-        if: steps.guard.outputs.run == 'true'
-        run: |
-          code=$(curl -sS --max-time 290 -o /tmp/out.json -w "%{http_code}" \
-            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
-            "https://admin.skoobilabs.com/api/cron/daily-ops")
-          echo "HTTP $code"; cat /tmp/out.json || true; echo ""
-          # daily-ops returns 200 even when a sub-job fails (it emails ops directly for those).
-          # A non-200 here means the whole endpoint is down/unreachable — the thing GitHub must alarm on.
-          if [ "$code" != "200" ]; then echo "::error::daily-ops returned HTTP $code — the ops cron is down"; exit 1; fi
-
-  finance-weekly:
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '5 14 * * 1'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Guard — skip until CRON_SECRET is configured
-        id: guard
-        run: |
-          if [ -z "${{ secrets.CRON_SECRET }}" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; else echo "run=true" >> "$GITHUB_OUTPUT"; fi
-      - name: Weekly finance to-dos (statements owed, invoices in flight, AI alerts)
-        if: steps.guard.outputs.run == 'true'
-        run: |
-          code=$(curl -sS --max-time 120 -o /tmp/out.json -w "%{http_code}" \
-            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
-            "https://admin.skoobilabs.com/api/cron/finance-weekly")
-          echo "HTTP $code"; cat /tmp/out.json || true; echo ""
-          if [ "$code" != "200" ]; then echo "::error::finance-weekly returned HTTP $code — the finance digest is down"; exit 1; fi
+          # 503 = one or more Vercel cron jobs have not completed within their allowance (details above).
+          # Any other non-200 = admin itself is unreachable. Both are the alarm this repo exists for.
+          if [ "$code" != "200" ]; then echo "::error::watchdog returned HTTP $code — a scheduled job is silent or admin is down"; exit 1; fi
 
   keepalive:
     if: github.event.schedule == '41 6 1 * *'
